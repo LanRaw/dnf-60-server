@@ -231,7 +231,7 @@ function apMail(s,day,row,medal) {
   }
   return inserted===1;
 }
-function apEvent(s,actions,arg) {
+function apEvent(s,actions,arg,ordinaryClear) {
   try {
     const ch=s && s.ch;
     if (!ch || !ch.id) return;
@@ -257,6 +257,13 @@ function apEvent(s,actions,arg) {
     if (cmd==='login' || cmd==='day' || fresh) events.push(1);
     if ((cmd==='login'||cmd==='day'||events.includes(14)||cmd==='job') && ch.expertJob>0) apCount(st,34);
     for (const action of events) if (Number.isInteger(action)) apCount(st,action,arg);
+    // Optional catch-up. The clear that first reaches 80 is not eligible.
+    const used=st.catchUpClears===undefined?0:st.catchUpClears;
+    if (ordinaryClear===true && previous>=80 && previous<100 && st.total<100 &&
+        Number.isInteger(used) && used>=0 && used<4) {
+      st.catchUpClears=used+1;
+      st.total=Math.min(100,st.total+5);
+    }
     if (changed || previous!==st.total) ch.kv.set(AP_KEY,st);
     if (cmd==='login' || cmd==='query' || cmd==='claim') {
       for (let i=0;st.pending.length && i<4;i++) {
@@ -285,7 +292,8 @@ function apEvent(s,actions,arg) {
         if (r.points[n]>0) left.push(names[k]+(k==='11'?'#'+r.arg:'')+'+'+r.points[n]);
       }
       for (let i=0;i<left.length;i+=6) apNotify(s,left.slice(i,i+6).join(' '));
-      if (!left.length) msg='今天已接入的项目都完成了。';
+      if (st.total>=80 && st.total<100 && used<4) apNotify(s,'普通地下城通关保底 +5，今日剩余 '+(4-used)+' 次。');
+      if (!left.length && st.total<80) msg='今天已接入的项目都完成了。';
     } else if (cmd==='query') {
       const ready=apRules().boxes.filter(r=>st.total>=r[0]&&!st.claimed.includes(r[0])).map(r=>r[0]);
       const gift=apRules().rules[(st.picked[11]||0)-1];
@@ -314,7 +322,12 @@ function apClear(s,d,rank) {
     if (def && Number(d.dungeonId)===100 && def.folderKey==='grimseeker') a.push(25);
     if (def && def.isAncient) a.push(27);
     if (def && def.dimensionGroup>0) a.push(28);
-    apEvent(s,a);
+    // Only server-confirmed clears from the normal settlement handler qualify.
+    const ordinary=!!(def && d.active && d.clearSent && !d.altar && !d.tower &&
+      !def.isAltar && !def.isTower && !def.isEvent && !def.isAncient && !def.isHell &&
+      !def.dimensionGroup && d.dungeonId>0 && d.dungeonId<10000 &&
+      ![100,3503].includes(Number(d.dungeonId)));
+    apEvent(s,a,undefined,ordinary);
   } catch(e) { log.error('A12 AP clear failed',e); }
 }
 function apSpecial(s,kind,id) {

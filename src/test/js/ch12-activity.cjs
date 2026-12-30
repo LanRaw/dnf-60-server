@@ -59,3 +59,32 @@ ap.apEvent(s,'login');ap.apEvent(s,'login');
 assert.deepEqual([...mails.values()],[2680773,2680771]);
 assert.equal(enter(3503),false);assert.equal(get().total,1);
 console.log('AP Sunday, secret vendor, staged scoring, duplicate claims and next-day medal passed');
+
+// The same completion may arrive more than once. Only the server-created run object counts.
+const state=()=>s.ch.kv.get('ap.a12.v1');
+const run=(fields={})=>({active:true,bossKilled:true,clearSent:true,dungeonId:2,followers:[],revivals:1,difficulty:0,...fields});
+const once=d=>{ap.apClear(s,d,0);ap.apClear(s,d,0)};
+for(let start=0;start<=100;start++){
+  for(let clears=0;clears<=6;clears++){
+    s.ch.kv.set('ap.a12.v1',{...state(),total:start,catchUpClears:0});
+    for(let i=0;i<clears;i++)once(run());
+    assert.equal(state().total,start<80?start:Math.min(100,start+clears*5));
+    assert.ok(state().catchUpClears<=4);
+  }
+}
+s.ch.kv.set('ap.a12.v1',{...state(),total:79,hits:{},catchUpClears:0});
+once(run({revivals:0}));
+assert.equal(state().total,80);
+for(const opts of [{clearSent:false},{active:false},{tutorial:true},{bossKilled:false},{tower:true},{altar:true},{dungeonId:100},{dungeonId:3503}]){
+  once(run(opts));assert.equal(state().total,80);
+}
+for(let i=0;i<4;i++)once(run());
+assert.equal(state().total,100);
+assert.equal(state().catchUpClears,4);
+ap.apEvent(s,'claim',100);ap.apEvent(s,'claim',100);
+assert.equal([...mails.values()].filter(i=>i===2680776).length,1);
+day++;ap.apEvent(s,'login');
+assert.equal(state().total,1);
+assert.equal(state().catchUpClears,undefined);
+assert.equal([...mails.values()].filter(i=>i===2680772).length,1);
+console.log('707 catch-up scenarios, exclusions, duplicate clears, gold medal and game-day reset passed');

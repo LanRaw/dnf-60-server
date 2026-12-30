@@ -263,6 +263,10 @@ function handleChat(s, pkt) {
   } else if (type === 5 || type === 9) {
     require('pvp').chat(s, type, text);
     s.reply(C2S.CHAT, writer().u8(1));
+  } else if (/^!ap(?:\s|$)/i.test(text.trim())) {
+    const match=/^!ap\s+(10|60|80|100)$/i.exec(text.trim());
+    s.reply(C2S.CHAT, writer().u8(1));
+    require('fatigue').apEvent(s,match?'claim':text.trim().toLowerCase()==='!ap list'?'tasks':'query',match?Number(match[1]):0);
   } else if (/^[!/]gm(\s|$)/.test(text)) {
     require('gmcmd').handleText(s, text);
     s.reply(C2S.CHAT, writer().u8(1));
@@ -397,6 +401,7 @@ function changeEmotion(s, emotion) {
     return false;
   }
   s.ch.kv.set('emotion', emotion);
+  require('fatigue').apEvent(s,3);
   s.reply(C2S.CHANGE_EMOTION, writer().u8(1).u16(emotion));
   const frame = require('charlist').frame(s, 0);
   s.raw(frame);

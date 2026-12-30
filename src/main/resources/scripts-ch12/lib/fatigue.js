@@ -47,6 +47,7 @@ function dailyReset(s, push) {
   ch.fatigueUsed = 0;
   ch.fatigueResetDay = today;
   if (push) sendFatigue(s);
+  if (push) apEvent(s,'day');
   return true;
 }
 
@@ -61,6 +62,7 @@ function consume(s, n) {
   const max = maxOf(ch);
   if (ch.fatigueUsed + n > max) return false;
   ch.fatigueUsed = ch.fatigueUsed + n;
+  if (n > 0 && ch.fatigueUsed >= 156 && ch.fatigueUsed - n < 156) apEvent(s,22);
   sendFatigue(s);
   return true;
 }
@@ -146,3 +148,191 @@ module.exports = {
   TICK_MS, TICK_GAIN, maxOf, sendFatigue, dailyReset, consume, sendStamina, recoverByTime, setStamina,
   startTownTicker, stopTownTicker, recoverWithGold,
 };
+
+
+// A12 AP. All entry points run on the owning character session thread.
+// No guessed client packets. Event adapters pass only committed game outcomes.
+const AP_KEY = 'ap.a12.v1';
+let apConfig;
+function apRules() {
+  if (apConfig) return apConfig;
+  const toks = require('pvftext').tokenize(pvf.text('etc/chn_actionpointsystem.etc') || '');
+  function table(key, width, count) {
+    const start = toks.indexOf('['+key+']'), end = toks.indexOf('[/'+key+']');
+    if (start < 0 || end-start-1 !== width*count) throw Error('AP table '+key);
+    const rows=[];
+    for (let i=start+1; i<end; i+=width) rows.push(toks.slice(i,i+width));
+    return rows;
+  }
+  const raw=table('action point list',15,119);
+  const rules=raw.map((row,i)=>{
+    const [id,group,action]=row.slice(0,3).map(Number);
+    const points=row.slice(4,9).map(Number);
+    const arg=String(row[9]).slice(1,-1),dow=String(row[10]).slice(1,-1);
+    const lo=Number(row[11]),hi=Number(row[12]);
+    if (id!==i+1 || !(group>=1 && group<=25) || !(action>=1 && action<=34) ||
+        !points.every(p=>Number.isInteger(p)&&p>=0&&p<=10) || !Number.isInteger(lo) || !Number.isInteger(hi))
+      throw Error('AP row '+id);
+    return {id,group,action,points,arg,dow,lo,hi};
+  });
+  const boxes=table('action point today reward',5,4).map(r=>r.slice(1).map(Number));
+  const medals=table('action point medal reward',4,3).map(r=>r.map(Number));
+  if (JSON.stringify(boxes)!=='[[10,1000,2680773,1],[60,1000,2680774,1],[80,1000,2680775,1],[100,1000,2680776,1]]' ||
+      JSON.stringify(medals)!=='[[80,89,2680770,1],[90,99,2680771,1],[100,1000,2680772,1]]' ||
+      !boxes.concat(medals).every(r=>!!pvf.items.get(r[2]))) throw Error('AP reward definitions');
+  apConfig={rules,boxes,medals};
+  return apConfig;
+}
+function apNew(ch,day) {
+  const dow=['SUN','MON','TUE','WED','THU','FRI','SAT'][(day+4)%7];
+  const eligible={}, picked={};
+  for (const r of apRules().rules) {
+    if ((r.lo && ch.level<r.lo)||(r.hi && ch.level>r.hi)||(r.dow && r.dow!==dow)) continue;
+    if (r.group===24 && [0,31,29,32,30][Number(ch.expertJob||0)]!==r.action) continue;
+    if (!eligible[r.group]) eligible[r.group]=[];
+    eligible[r.group].push(r);
+  }
+  for (const g of Object.keys(eligible)) {
+    const options=eligible[g];
+    // Stable per character and game day, even if the session reconnects.
+    let seed=(Number(ch.id)*31+day*173+Number(g)*997)>>>0;
+    seed=Math.imul(seed^(seed>>>16),0x45d9f3b)>>>0;
+    const r=options[seed%options.length];
+    picked[r.action]=r.id;
+  }
+  return {day,picked,hits:{},total:0,claimed:[],pending:[]};
+}
+function apCount(st,action,arg) {
+  const id=st.picked[action];
+  if (!id || st.total>=100) return false;
+  const r=apRules().rules[id-1];
+  if (!r || r.action!==action || (action===11 && String(arg)!==r.arg)) return false;
+  const n=Number(st.hits[action]||0);
+  if (!Number.isInteger(n) || n<0 || !r.points[n]) return false;
+  st.total=Math.min(100, st.total+r.points[n]);
+  st.hits[action]=n+1;
+  return true;
+}
+function apNotify(s,msg) {
+  s.notify(require('proto').S2C.CHAT,require('gm').noticeBody('[活跃度] '+msg));
+}
+function apMail(s,day,row,medal) {
+  const cid=s.ch.id, item=row[2], sender='活跃度';
+  const title=(medal?'奖牌':'礼盒 '+row[0]+'点')+' AP-'+day;
+  const body=medal?'前一游戏日活跃度奖牌':'当日活跃度礼盒';
+  // System sender 0, one title per day/tier. Include soft-deleted and claimed
+  // rows in the guard so stale in-memory state cannot redeliver on reconnect.
+  const inserted=db.exec('INSERT INTO mails (character_id,sender_id,sender_name,title,body,item_id,item_count) '+
+    'SELECT ?,0,?,?,?,?,? FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM mails WHERE character_id=? AND sender_id=0 AND sender_name=? AND title=?)',
+    cid,sender,title,body,item,row[3],cid,sender,title);
+  if (inserted!==1) {
+    const old=db.queryOne('SELECT id FROM mails WHERE character_id=? AND sender_id=0 AND sender_name=? AND title=? AND item_id=? AND item_count=? LIMIT 1',cid,sender,title,item,row[3]);
+    if (!old) throw Error('AP mail not confirmed');
+  }
+  return inserted===1;
+}
+function apEvent(s,actions,arg) {
+  try {
+    const ch=s && s.ch;
+    if (!ch || !ch.id) return;
+    const day=Number(server.gameDay());
+    if (!Number.isInteger(day) || day<1) return;
+    const saved=ch.kv.get(AP_KEY,null);
+    let st=saved?JSON.parse(JSON.stringify(saved)):null;
+    if (st && (!Number.isInteger(st.day)||st.day>day||!Number.isInteger(st.total)||st.total<0||st.total>100||
+      !st.picked||!st.hits||!Array.isArray(st.claimed)||!Array.isArray(st.pending))) throw Error('AP invalid saved state');
+    const fresh=!st || st.day!==day;
+    if (fresh) {
+      const old=st;
+      st=apNew(ch,day);
+      if (old) {
+        st.pending=old.pending;
+        if (old.total>=80) st.pending.push([old.day,old.total]);
+      }
+    }
+    const previous=st.total;
+    let changed=fresh, sent=false;
+    const cmd=typeof actions==='string' ? actions : '';
+    const events=Array.isArray(actions)?actions:[actions];
+    if (cmd==='login' || cmd==='day' || fresh) events.push(1);
+    if ((cmd==='login'||cmd==='day'||events.includes(14)||cmd==='job') && ch.expertJob>0) apCount(st,34);
+    for (const action of events) if (Number.isInteger(action)) apCount(st,action,arg);
+    if (changed || previous!==st.total) ch.kv.set(AP_KEY,st);
+    if (cmd==='login' || cmd==='query' || cmd==='claim') {
+      for (let i=0;st.pending.length && i<4;i++) {
+        const [d,p]=st.pending[0],m=apRules().medals.find(r=>p>=r[0]&&p<=r[1]);
+        if (!m || !Number.isInteger(d) || d>=day || p>100) throw Error('AP invalid medal');
+        sent=apMail(s,d,m,true)||sent;
+        st.pending.shift();ch.kv.set(AP_KEY,st);
+      }
+    }
+    let msg='';
+    if (cmd==='claim') {
+      const box=apRules().boxes.find(r=>r[0]===arg);
+      if (!box || st.total<arg) msg='尚未达到该档。';
+      else if (st.claimed.includes(arg)) msg='该档今天已经领取。';
+      else {
+        sent=apMail(s,day,box,false)||sent;
+        st.claimed.push(arg);ch.kv.set(AP_KEY,st);
+        msg='请到邮箱领取 '+arg+' 点礼盒。';
+      }
+    } else if (cmd==='tasks') {
+      const names={1:'登录',3:'心情',4:'袖珍罐',6:'NPC生产',7:'分解',8:'金牌',9:'拍卖上架',10:'组队通关',11:'赠礼',12:'强化',13:'加百利',14:'每日任务',15:'无复活通关',16:'S级',17:'王者',18:'个人战',19:'团队战',20:'擂台赛',21:'金牌装备',22:'疲劳156',24:'逆袭之谷',25:'南部溪谷',26:'无尽祭坛',27:'远古',28:'异界',29:'炼金',30:'控偶',32:'自用分解机',34:'副职业'};
+      const left=[];
+      for (const k of Object.keys(st.picked)) {
+        if (!names[k]) continue;
+        const r=apRules().rules[st.picked[k]-1],n=st.hits[k]||0;
+        if (r.points[n]>0) left.push(names[k]+(k==='11'?'#'+r.arg:'')+'+'+r.points[n]);
+      }
+      for (let i=0;i<left.length;i+=6) apNotify(s,left.slice(i,i+6).join(' '));
+      if (!left.length) msg='今天已接入的项目都完成了。';
+    } else if (cmd==='query') {
+      const ready=apRules().boxes.filter(r=>st.total>=r[0]&&!st.claimed.includes(r[0])).map(r=>r[0]);
+      const gift=apRules().rules[(st.picked[11]||0)-1];
+      msg='今日 '+st.total+'/100，可领 '+(ready.join('/')||'暂无')+'。!ap list 查看任务，!ap 10 领首档。'+(gift?'赠礼 NPC '+gift.arg+'。':'');
+    } else if (apRules().boxes.some(r=>previous<r[0]&&st.total>=r[0])) msg='已达 '+st.total+' 点，输入 !ap 查看可领礼盒。';
+    if (sent) require('mail').notifyNew(s);
+    if (msg) apNotify(s,msg);
+    return st.total;
+  } catch(e) {
+    log.error('A12 AP event failed',e);
+    if (actions==='query'||actions==='claim') { try { apNotify(s,'暂时无法确认，请先查看邮箱，稍后重试。'); } catch(_){} }
+  }
+}
+function apClear(s,d,rank) {
+  try {
+    if (!d || !d.bossKilled || d.tutorial || d.apRecorded) return;
+    d.apRecorded=true;
+    const a=[];
+    if (d.leaderSid || (d.followers && d.followers.length)) a.push(10);
+    if (d.revivals===0) a.push(15);
+    if (rank>=85) a.push(16);
+    if (d.difficulty>=3) a.push(17);
+    const def=pvf.dungeons.get(d.dungeonId);
+    if (def && Number(d.dungeonId)===3503 && def.folderKey==='counterattackarea') a.push(24);
+    if (d.secretOpened && d.secretPlan && [1002,1003].includes(d.secretPlan.npc)) a.push(13);
+    if (def && Number(d.dungeonId)===100 && def.folderKey==='grimseeker') a.push(25);
+    if (def && def.isAncient) a.push(27);
+    if (def && def.dimensionGroup>0) a.push(28);
+    apEvent(s,a);
+  } catch(e) { log.error('A12 AP clear failed',e); }
+}
+function apSpecial(s,kind,id) {
+  try {
+    if (kind==='jar') {
+      const found=[9,13,14,23,27].some(no=>{
+        const shop=pvf.npcs.shop(no);return shop && Array.from(shop.items).includes(id);
+      });
+      if (found) apEvent(s,4);
+    } else if (kind==='quest') {
+      const q=pvf.quests.get(id);
+      apEvent(s,q&&String(q.grade)==='[daily]'?14:'job');
+    } else if (kind==='recipe') {
+      const shop=pvf.npcs.shop(20);
+      if (shop && Array.from(shop.items).includes(id)) apEvent(s,6);
+    }
+  } catch(e) { log.error('A12 AP special failed',e); }
+}
+module.exports.apEvent=apEvent;
+module.exports.apClear=apClear;
+module.exports.apSpecial=apSpecial;

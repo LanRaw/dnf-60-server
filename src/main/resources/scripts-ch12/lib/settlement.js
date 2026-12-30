@@ -269,6 +269,7 @@ function sendClear(s) {
   for (let i = 0; i < 4; i++) w.u8(0);
   w.u32(elapsedU32).u8(0);
   s.notify(dungeon.N.CLEAR_REWARD, w);
+  require('shop').openSecret(s,d);
   log.info('通关结算 副本', d.dungeonId, '难度', d.difficulty, '评分', rank, '分数', score,
     'a12(' + a12Pr.rankByte + '+' + a12Pr.timeBonus + ')',
     'len=' + (d.lastResultLen || 0), 'hex=' + (d.lastResultHex || ''),
@@ -276,6 +277,7 @@ function sendClear(s) {
 
   // 通关记录 + 难度解锁（持久化到 character_dungeons）
   const rec = dungeon.recordClear(ch, d.dungeonId, d.difficulty, rank, clearMs);
+  require('fatigue').apClear(s,d,rank);
   if (rec.unlocked) {
     require('quests').sendDungeonList(s);
     log.info('解锁难度', d.dungeonId, rec.maxDifficulty);
@@ -407,6 +409,7 @@ function selectCard(s, type, idx) {
       if (c.gold.itemId === 0) inv.addGold(s, Math.max(0, c.gold.count));
       else inv.addItem(s, c.gold.itemId, inv.isEquipment(c.gold.itemId) ? 1 : Math.max(1, c.gold.count));
       c.goldBought = true;
+      require('fatigue').apEvent(s,c.gold.itemId > 0 && inv.isEquipment(c.gold.itemId) ? [8,21] : 8);
       c.goldIdx = idx;
       inv.sendFull(s);
     }

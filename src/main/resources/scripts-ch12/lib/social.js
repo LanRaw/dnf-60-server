@@ -249,6 +249,14 @@ function handleChat(s, pkt) {
   const len = pkt.u32();
   if (len === 0 || len >= 256 || pkt.remaining() < len) { pkt.seek(0); return false; }
   const text = util.fromGbk(pkt.bytes(len));
+  // BEGIN shared vault command
+  if (type===0 && /^!vault(?:\s|$)/i.test(text.trim())) {
+    pkt.seek(0);
+    s.reply(C2S.CHAT, writer().u8(1));
+    require('cargo').vaultCommand(s,text);
+    return true;
+  }
+  // END shared vault command
   let handled = true;
   if ((type === 1 || type === 7 || type === 33) && pkt.remaining() >= 5 && pkt.peek(pkt.offset()) + pkt.peek(pkt.offset() + 1) + pkt.peek(pkt.offset() + 2) + pkt.peek(pkt.offset() + 3) > 0) {
     // 私聊（A12：文本后带 u32 长度 + 收件人名 + u8 服务器组）；没有收件人时按普通区域聊天处理（C# 行为）

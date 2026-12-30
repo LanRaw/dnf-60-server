@@ -2,7 +2,7 @@
 // @name cargo
 // @title 物品空间：背包/仓库/账号金库/穿戴
 // @category 公共库
-// @desc MOVE_ITEMSPACE（19）的全部移动规则：背包内交换/拆分/合并（A12 SwapBagItems）、穿戴（C# HandleMoveItem + A12 ReadEquipmentMove）、个人仓库（A12 Handle_CARGO_MOVE，网络 space 2，存 character_items space 1）、账号金库（跨角色共享，存 s.account.kv 'vault'，网络空间号未确认暂定 12）；仓库/金库 0:13 同步与整理。
+// @desc MOVE_ITEMSPACE（19）的全部移动规则：背包内交换/拆分/合并（A12 SwapBagItems）、穿戴（C# HandleMoveItem + A12 ReadEquipmentMove）、个人仓库（A12 Handle_CARGO_MOVE，网络 space 2，存 character_items space 1）、账号金库空间未确认。禁用暂定空间写入，使用 !vault 在城镇查询并确认存取。
 
 'use strict';
 
@@ -10,8 +10,8 @@ const P = require('proto');
 
 /** 个人仓库格数（A12 cargo_capacity 取值 8,24,...,120；新角色默认 8 格铁质金库，需通过金库升级工具逐步扩充到 120 格坚固的金刚石金库）。 */
 const CARGO_DEFAULT = 8;
-/** 账号金库格数（s.account.kv 'vault'.capacity 覆盖）。 */
-const VAULT_DEFAULT = 120;
+/** ch12 未开户没有容量。不得套用个人仓库的 120 格上限。 */
+const VAULT_DEFAULT = 0;
 
 function inv() { return require('inventory'); }
 
@@ -22,27 +22,28 @@ function cargoCapacity(s) {
 }
 
 /**
- * 账号金库数据（s.account.kv 'vault'）：{capacity, items:[{slot, itemId, count, upgrade, durability, grade, amplifyType, amplifyValue, seal, locked, expireAt, enchantCard}]}。
- * 同一账号同时只能有一个角色在线（login 踢掉其他连接），因此不会并发修改。
- * @param {Session} s
- * @returns {{capacity:number, items:Array<Object>}}
+ * 只读兼容接口。未开户、非 A12 档位或记录异常均返回空视图。
+ * 已有账号数据不迁移、不裁剪，也不把物品放入角色 space 2。
  */
 function vaultData(s) {
-  const v = s.account.kv.get('vault', null) || {};
-  const capacity = Number(v.capacity) > 0 ? Math.min(255, Number(v.capacity)) : VAULT_DEFAULT;
-  const items = Array.isArray(v.items) ? v.items.filter(r => r && r.itemId > 0 && r.count > 0) : [];
-  return { capacity, items };
+  const empty = { capacity: VAULT_DEFAULT, items: [] };
+  const kv = s && s.account && s.account.kv;
+  if (!kv || typeof kv.get !== 'function') return empty;
+  const v = kv.get('vault', null);
+  if (!v || ![8, 16, 24, 32, 40, 48, 56].includes(v.capacity) || !Array.isArray(v.items)) return empty;
+  const used = new Set();
+  for (const r of v.items) {
+    if (!r || !Number.isInteger(r.slot) || r.slot < 0 || r.slot >= v.capacity ||
+        used.has(r.slot) || !Number.isInteger(r.itemId) || r.itemId < 1 ||
+        !Number.isInteger(r.count) || r.count < 1) return empty;
+    used.add(r.slot);
+  }
+  return JSON.parse(JSON.stringify(v));
 }
 
-function saveVault(s, v) {
-  v.items.sort((a, b) => a.slot - b.slot);
-  s.account.kv.set('vault', { capacity: v.capacity, items: v.items });
-}
+// A12 未验证开户、扣费和金币协议。禁止通过兼容接口覆盖已有余额、物品或扩展字段。
+function saveVault(s, v) { return false; }
 
-/**
- * 容器抽象：get(slot) / put(slot, 值) / remove(slot) / valid(slot, itemId) / commit()。
- * 角色物品表容器直接改行；金库容器改内存对象，commit() 写回 kv。
- */
 function rowContainer(s, space, wire, slotOk) {
   return {
     wire, space,
@@ -81,27 +82,7 @@ function container(s, wire) {
     const cap = cargoCapacity(s);
     return rowContainer(s, I.SPACE.STORAGE, wire, (slot, itemId) => slot >= 0 && slot < cap && !(itemId && I.isAvatarItem(itemId)));
   }
-  if (wire === I.WIRE.VAULT) {
-    const v = vaultData(s);
-    const now = server.unix;
-    v.items = v.items.filter(r => !I.isExpired(r, now));
-    let dirty = false;
-    return {
-      wire, space: -1,
-      get(slot) { return v.items.find(r => r.slot === slot) || null; },
-      put(slot, values) {
-        const o = Object.assign({ slot }, I.putValues(values));
-        const i = v.items.findIndex(r => r.slot === slot);
-        if (i >= 0) v.items[i] = o; else v.items.push(o);
-        dirty = true;
-        return o;
-      },
-      remove(slot) { v.items = v.items.filter(r => r.slot !== slot); dirty = true; },
-      valid(slot) { return slot >= 0 && slot < v.capacity; },
-      commit() { saveVault(s, v); },
-      data: v,
-    };
-  }
+  // 暂定的账号空间不是可写容器。与其他未知空间一致，在转移物品前拒绝。
   return null;
 }
 
@@ -253,21 +234,11 @@ function sendCargo(s) {
   s.notify(P.S2C.ITEM_LIST, syncBody(I.WIRE.CARGO, cargoCapacity(s), rows));
 }
 
-/**
- * 账号金库全量 0:13（格式按仓库，空间号 12 未确认）。
- * @param {Session} s
- */
-function sendVault(s) {
-  if (!s.account || !s.ch) return;
-  const v = vaultData(s);
-  const I = inv();
-  s.notify(P.S2C.ITEM_LIST, syncBody(I.WIRE.VAULT, v.capacity, v.items.filter(r => !I.isExpired(r))));
-}
+/** 保留调用接口，禁止按个人仓库格式猜测账号金库同步。 */
+function sendVault(s) { return false; }
 
-/** 仓库 + 金库同步（建议选角后调用，见 docs/SCRIPTS_ITEMS.md）。 */
 function sendAll(s) {
   sendCargo(s);
-  sendVault(s);
 }
 
 /**
@@ -286,3 +257,186 @@ module.exports = {
   CARGO_DEFAULT, VAULT_DEFAULT, cargoCapacity, vaultData, saveVault, container, transfer, readMove, move,
   sendCargo, sendVault, sendAll, sortCargo, bagSlotOk,
 };
+
+
+// A12 command fallback. Never treat an unverified client item space as writable.
+// db.tx and the role flush use the same Spring transaction. Lock the account
+// before reading its current balance, including when no account_kv row exists.
+const VKEY='ch12.shared.v1', VSTAMP='ch12.shared.receipt';
+function vaultRules() {
+  const t=require('pvftext').tokenize(pvf.text('etc/accountcargo.etc')||'');
+  const a=t.indexOf('[upgrade info]'), b=t.indexOf('[/upgrade info]');
+  const level=Number(t[t.indexOf('[required level]')+1]);
+  const material=Number(t[t.indexOf('[required item]')+1]);
+  if (a<0 || b-a!==29 || level!==60 || material!==3299) throw Error('vault rules');
+  const tiers=[];
+  for (let i=a+1;i<b;i+=4) {
+    const [capacity,cap,cost,fee]=t.slice(i,i+4).map(Number);
+    if (capacity!==(tiers.length+1)*8 || cap!==100000000+tiers.length*50000000 ||
+        cost!==[0,50,75,100,125,150,175][tiers.length] || fee!==(tiers.length?0:2000000)) throw Error('vault tier');
+    tiers.push({capacity,cap,cost,fee});
+  }
+  return {level,material,tiers};
+}
+function vaultTell(s,text) {
+  s.notify(P.S2C.CHAT,require('gm').noticeBody('[账号金库] '+text));
+}
+function vaultAssert(ok,msg) {
+  if (!ok) {const e=Error('vault rejected');e.vaultReason=msg;throw e;}
+}
+function vaultAllowed(r) {
+  const I=inv(),d=r&&I.itemDef(r.itemId);
+  return !!(d && Number.isSafeInteger(r.count) && r.count>=1 && r.count<=I.stackLimit(r.itemId) &&
+    d.space===0 && !d.isQuestItem && !I.isAvatarItem(r.itemId) && !I.isTowerItem(r.itemId) &&
+    !I.isLocked(r) && !Number(r.expireAt||0) && ['[free]','[trade]'].includes(String(d.attachType)) &&
+    (!d.isEquipment() || r.count===1));
+}
+function vaultLoad(s,rules,write) {
+  const account=s.accountId;
+  if (write) {
+    const owner=db.queryOne('SELECT id FROM accounts WHERE id=? FOR UPDATE',account);
+    const role=db.queryOne('SELECT id FROM characters WHERE id=? AND account_id=? AND deleted=0 FOR UPDATE',s.ch.id,account);
+    vaultAssert(owner&&role,'角色归属异常。');
+  }
+  const row=db.queryOne("SELECT v FROM account_kv WHERE account_id=? AND k=?"+(write?' FOR UPDATE':''),account,VKEY);
+  if (!row) {
+    vaultAssert(!db.queryOne("SELECT 1 AS present FROM account_kv WHERE account_id=? AND k='vault'",account),'检测到旧金库，请管理员核对，不自动覆盖。');
+    return {capacity:0,gold:0,items:[],rev:0};
+  }
+  const v=JSON.parse(String(row.v)),tier=rules.tiers.find(t=>t.capacity===v.capacity);
+  vaultAssert(tier && Number.isSafeInteger(v.rev) && v.rev>0 && Number.isSafeInteger(v.gold) &&
+    v.gold>=0 && v.gold<=tier.cap && Array.isArray(v.items) && v.items.length<=v.capacity,'金库记录异常。');
+  const used=new Set();
+  for(const r of v.items) {
+    vaultAssert(r && Number.isInteger(r.slot) && r.slot>=1 && r.slot<=v.capacity && !used.has(r.slot) &&
+      Number.isInteger(r.itemId) && r.itemId>0 && Number.isInteger(r.count) && r.count>0,'格子记录异常。');
+    used.add(r.slot);
+  }
+  return v;
+}
+function vaultPlan(s,v,rules,parts,apply) {
+  const I=inv(),ch=s.ch,[op,x,y]=parts,slot=Number(x),qty=Number(y);
+  const tier=rules.tiers.find(t=>t.capacity===v.capacity);
+  const need=(ok,msg)=>vaultAssert(ok,msg||'输入 !vault help 查看命令。');
+  let label='',updated=[],cost=0;
+  if (op==='open') {
+    need(parts.length===1 && !tier,'已开户或参数错误。');
+    need(ch.level>=rules.level,'需60级角色开户。');
+    const t=rules.tiers[0];cost=t.fee;
+    label='开户 '+t.capacity+' 格，消耗 '+cost+' 金币';
+    if (apply) v.capacity=t.capacity;
+  } else {
+    need(tier,'请先 !vault open 开户。');
+    if (op==='upgrade') {
+      const t=rules.tiers[v.capacity/8];
+      need(parts.length===1 && t,'已满级或参数错误。');
+      const rows=ch.items.where(0).filter(r=>r.itemId===rules.material && r.slot>=3 && !I.isLocked(r) && !r.expireAt && r.count>0);
+      need(rows.reduce((a,r)=>a+r.count,0)>=t.cost,'升级需要 '+t.cost+' 个未锁定的材料 #'+rules.material);
+      label='扩充至 '+t.capacity+' 格，消耗 #'+rules.material+' ×'+t.cost;
+      if(apply){
+        let left=t.cost;
+        for(const r of rows){
+          if(!left)break;
+          const n=Math.min(left,r.count),change=I.takeFrom(s,0,r.slot,n);
+          need(change,'材料已改变。');updated.push(change);left-=n;
+        }
+        need(!left);v.capacity=t.capacity;
+      }
+    } else if (op==='deposit'||op==='withdraw') {
+      need(parts.length===2 && Number.isSafeInteger(slot)&&slot>0);
+      cost=op==='deposit'?slot:-slot;
+      need(v.gold+cost>=0 && v.gold+cost<=tier.cap,'金库余额不足或超出容量。');
+      label=(cost>0?'存入':'取出')+slot+' 金币';
+      if(apply)v.gold+=cost;
+    } else {
+      need((op==='put'||op==='get') && parts.length===3 && Number.isInteger(slot) && Number.isInteger(qty)&&qty>0);
+      const put=op==='put';
+      const r=put?ch.items.get(0,slot):v.items.find(it=>it.slot===slot);
+      need(r && (!put || slot>=3) && vaultAllowed(r) && qty<=r.count,'仅允许足量、可交易、永久且未锁定的普通物品。');
+      const fields=I.copyFields(r);
+      const mark=JSON.stringify(fields);
+      fields.count=qty;
+      label=(put?'存入':'取出')+(I.itemDef(r.itemId).name||'物品')+' #'+r.itemId+' ×'+qty+'，来源格 '+slot;
+      if(put){
+        need(v.items.length<v.capacity,'金库已满。');
+        if(apply){
+          let free=1;while(v.items.some(i=>i.slot===free))free++;
+          const change=I.takeFrom(s,0,slot,qty);
+          need(change,'物品已改变。');updated.push(change);
+          v.items.push(Object.assign({slot:free},fields));
+        }
+      }else if(apply){
+        const [start,end]=I.rangeOf(r.itemId);
+        const free=I.firstEmpty(ch,start,end);
+        need(free>0,'对应背包栏需要一个空格。');
+        const result=ch.items.put([0,free],I.putValues(fields));
+        need(result && JSON.stringify(I.copyFields(result))===JSON.stringify(fields),'物品字段不一致。');
+        updated.push(result);
+        if(r.count===qty)v.items=v.items.filter(i=>i.slot!==slot);else r.count-=qty;
+      }
+      return {label,updated,mark};
+    }
+  }
+  need(I.gold(s)>=cost && I.gold(s)-cost<=I.LIMIT.GOLD,'角色金币不足或超出上限。');
+  if(apply&&cost)need(I.addGold(s,-cost),'金币变动失败。');
+  return {label,updated,mark:label};
+}
+function vaultCommand(s,text) {
+  const I=inv();
+  let message;
+  try {
+    vaultAssert(s && s.ch && s.account && s.accountId>0 && !s.closed && !P.inDungeon(s) &&
+      !s.data.inSelect && !s.data.pstore && !s.data.pstoreSetup && !server.sharedGet('trade.s.'+s.id,null),'请退出副本、交易或摆摊，回城后操作。');
+    const rules=vaultRules(),parts=text.trim().toLowerCase().split(/\s+/).slice(1);
+    const op=parts[0]||'list',cid=s.ch.id,aid=s.accountId;
+    const pending=s.data.vaultPreview;s.data.vaultPreview=null;
+    if(op==='help'){
+      vaultTell(s,'!vault open 开户，upgrade 扩容，list 金库，bag 背包。列表可加页码。');
+      vaultTell(s,'!vault put 背包格 数量 / !vault get 金库格 数量');
+      vaultTell(s,'!vault deposit 金额 / !vault withdraw 金额。预览后 !vault ok 确认。');return;
+    }
+    if(op!=='ok'){
+      const v=vaultLoad(s,rules,false);
+      if(op==='bag'||op==='list'){
+        const rows=(op==='bag'?s.ch.items.where(0).filter(r=>r.slot>=3&&vaultAllowed(r)):v.items).slice().sort((a,b)=>a.slot-b.slot);
+        const page=Number(parts[1]||1),pages=Math.max(1,Math.ceil(rows.length/5));
+        vaultAssert(Number.isInteger(page)&&page>=1&&page<=pages,'页码无效。');
+        const t=rules.tiers.find(a=>a.capacity===v.capacity);
+        vaultTell(s,(op==='bag'?'可存背包':t?'已用 '+rows.length+'/'+v.capacity+'，金币 '+v.gold+'/'+t.cap:'未开户，!vault open')+' 第'+page+'/'+pages+'页，!vault help');
+        for(const r of rows.slice((page-1)*5,page*5))vaultTell(s,r.slot+' 格 '+(I.itemDef(r.itemId)||{}).name+' #'+r.itemId+' ×'+r.count);
+        return;
+      }
+      const req=vaultPlan(s,v,rules,parts,false);
+      s.data.vaultPreview={cid,aid,rev:v.rev,parts,mark:req.mark,until:server.unix+60};
+      vaultTell(s,req.label+'。60秒内发送 !vault ok 确认。');return;
+    }
+    vaultAssert(parts.length===1 && pending && pending.cid===cid && pending.aid===aid && pending.until>server.unix,'请重新预览操作。');
+    const snap=I.snapshot(s),prev=s.ch.kv.get(VSTAMP,0);
+    let result;
+    try {
+      db.tx(()=>{
+        const v=vaultLoad(s,rules,true);
+        vaultAssert(v.rev===pending.rev,'金库已变化，请重新查询。');
+        result=vaultPlan(s,v,rules,pending.parts,true);
+        vaultAssert(result.mark===pending.mark,'预览后物品已改变。');
+        v.rev++;
+        const receipt=String(cid)+'-'+String(v.rev);
+        s.ch.kv.set(VSTAMP,receipt);
+        s.flush();
+        const stamp=db.queryOne('SELECT v FROM character_kv WHERE character_id=? AND k=?',cid,VSTAMP);
+        vaultAssert(stamp && JSON.parse(String(stamp.v))===receipt,'角色存档未确认。');
+        const json=JSON.stringify(v);
+        const n=v.rev===1?db.exec('INSERT INTO account_kv(account_id,k,v) VALUES (?,?,?)',aid,VKEY,json):
+          db.exec('UPDATE account_kv SET v=? WHERE account_id=? AND k=?',json,aid,VKEY);
+        vaultAssert(n===1,'金库写入失败。');
+        return true;
+      });
+    } catch(e) {
+      snap.restore();s.ch.kv.set(VSTAMP,prev);throw e;
+    }
+    message=result.label+'，已完成。';
+    try{I.sendChanged(s,result.updated,true);}catch(e){message+='请重登刷新。';}
+  } catch(e){message=e.vaultReason||'未确认成功，请查看金库后再操作。';if(!e.vaultReason)log.error('vault command failed',e);}
+  vaultTell(s,message);
+}
+module.exports.vaultCommand=vaultCommand;

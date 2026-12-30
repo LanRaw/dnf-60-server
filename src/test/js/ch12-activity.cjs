@@ -18,14 +18,14 @@ const pvf={text:k=>k.includes('secretshop')?catalog:rules,items:{get:id=>({space
   dungeons:{get:id=>({folderKey:id===3503?'counterattackarea':'ordinary'})}};
 const packets=[],mails=new Map();
 let day=21003;
-const db={exec(sql,cid,from,title,body,item,count){
+const db={tx:cb=>cb(),exec(sql,cid,from,title,body,item,count){
   if(mails.has(cid+title))return 0;
-  assert.equal(count,1);mails.set(cid+title,item);return 1;
-},queryOne(sql,cid,from,title){return mails.has(cid+title)?{id:1}:null}};
+  assert.equal(count,item?1:0);mails.set(cid+title,item);return 1;
+},queryOne(sql,cid,from,title){if(sql.includes("FROM characters"))return {id:cid}; const item=mails.get(cid+title);return item===undefined?null:{item_id:item,item_count:item?1:0}}};
 const libs={proto:{S2C:{CHAT:12}},mail:{notifyNew(){}},gm:{noticeBody:x=>x}};
 const writer=()=>({u32(){return this},u8(){return this}});
 for(const k of ['pvftext','fatigue','shop']){
-  const ctx={module:{exports:{}},pvf,server:{gameDay:()=>day},db,writer,require:n=>libs[n],log:{error(msg,e){throw e}}};
+  const ctx={util:{gbk:v=>Buffer.from(v)},module:{exports:{}},pvf,server:{gameDay:()=>day},db,writer,require:n=>libs[n],log:{error(msg,e){throw e}}};
   vm.runInNewContext(script(k),ctx);
   libs[k]=ctx.module.exports;
 }
@@ -50,12 +50,23 @@ for(const expected of [6,8,9,9]){
   assert.equal(get().total,expected);
 }
 assert.equal(packets.filter(n=>n===283).length,4);
-ap.apEvent(s,'claim',10);assert.equal(mails.size,0);
-ap.apEvent(s,3);ap.apEvent(s,'claim',10);ap.apEvent(s,'claim',10);
+assert.equal(mails.size,0);
+ap.apEvent(s,3);
 assert.deepEqual([...mails.values()],[2680773]);
-s.ch.kv.set('ap.a12.v1',{...get(),total:90});day++;
+assert.ok(!packets.includes(12));
+s.ch.kv.set('ap.a12.v1',{...get(),claimed:[]});
+ap.apEvent(s,'login');
+assert.equal(mails.size,1);
+const brief=ap.apInbox(s);
+assert.ok(brief.body.includes('10/100')&&!brief.body.includes('!ap'));
+ap.apInbox(s);
+assert.equal(mails.size,2);
+s.ch.kv.set('ap.a12.v1',{...get(),total:90});
+ap.apEvent(s,'login');
+assert.deepEqual([...mails.values()],[2680773,0,2680774,2680775]);
+day++;
 assert.equal(ap.apEvent(s,'day'),1);
 ap.apEvent(s,'login');ap.apEvent(s,'login');
-assert.deepEqual([...mails.values()],[2680773,2680771]);
+assert.deepEqual([...mails.values()],[2680773,0,2680774,2680775,2680771]);
 assert.equal(enter(3503),false);assert.equal(get().total,1);
 console.log('AP Sunday, secret vendor, staged scoring, duplicate claims and next-day medal passed');

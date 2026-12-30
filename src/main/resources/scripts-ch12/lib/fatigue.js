@@ -216,20 +216,96 @@ function apCount(st,action,arg) {
 function apNotify(s,msg) {
   s.notify(require('proto').S2C.CHAT,require('gm').noticeBody('[活跃度] '+msg));
 }
-function apMail(s,day,row,medal) {
-  const cid=s.ch.id, item=row[2], sender='活跃度';
-  const title=(medal?'奖牌':'礼盒 '+row[0]+'点')+' AP-'+day;
-  const body=medal?'前一游戏日活跃度奖牌':'当日活跃度礼盒';
-  // System sender 0, one title per day/tier. Include soft-deleted and claimed
-  // rows in the guard so stale in-memory state cannot redeliver on reconnect.
-  const inserted=db.exec('INSERT INTO mails (character_id,sender_id,sender_name,title,body,item_id,item_count) '+
-    'SELECT ?,0,?,?,?,?,? FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM mails WHERE character_id=? AND sender_id=0 AND sender_name=? AND title=?)',
-    cid,sender,title,body,item,row[3],cid,sender,title);
-  if (inserted!==1) {
-    const old=db.queryOne('SELECT id FROM mails WHERE character_id=? AND sender_id=0 AND sender_name=? AND title=? AND item_id=? AND item_count=? LIMIT 1',cid,sender,title,item,row[3]);
-    if (!old) throw Error('AP mail not confirmed');
+const AP_LABELS={1:'登录',3:'心情',4:'袖珍罐',6:'NPC生产',7:'分解',8:'金牌',9:'拍卖上架',10:'组队通关',11:'赠礼',12:'强化',13:'加百利',14:'每日任务',15:'无复活通关',16:'S级',17:'王者',18:'个人战',19:'团队战',20:'擂台赛',21:'金牌装备',22:'疲劳156',24:'逆袭之谷',25:'南部溪谷',26:'无尽祭坛',27:'远古',28:'异界',29:'炼金',30:'控偶',32:'自用分解机',34:'副职业'};
+function apLetterTitle(day) {
+  return '今日挑战 '+new Date(day*86400000).toISOString().slice(0,10);
+}
+function apSummary(st,guide) {
+  const rows=apRules().rules, left=[];
+  let done=0;
+  for(const key of Object.keys(st.picked)){
+    const name=AP_LABELS[key], row=rows[st.picked[key]-1];
+    if(!name || !row || row.action!==Number(key))continue;
+    const points=row.points[st.hits[key]||0];
+    if(!points){done++;continue;}
+    let tag=name;
+    if(key==='11'){
+      const npc=pvf.npcs && pvf.npcs.get ? pvf.npcs.get(Number(row.arg)) : null;
+      tag='赠礼'+(npc && npc.name ? String(npc.name).slice(0,8):'#'+row.arg);
+    }
+    left.push(tag+'+'+points);
   }
-  return inserted===1;
+  const tier=apRules().boxes.find(r=>r[0]>st.total);
+  const line=st.total>=100?'已满分，次日可获金牌。':
+    '下档 '+tier[0]+' 点，还差 '+(tier[0]-st.total)+' 点。';
+  const body=['活跃度 '+st.total+'/100  '+line,'10 / 60 / 80 / 100 点礼盒自动寄出，点邮件附件领取。'];
+  if(st.total<100){
+    const labels=guide?left:left.slice(0,6);
+    if(labels.length)body.push('可继续挑战（下次得分）');
+    for(let i=0;i<labels.length;i+=3)body.push(labels.slice(i,i+3).join('  '));
+  }
+  body.push('本次快照，早上 6 点重置。');
+  while(body.length>4 && util.gbk(body.join('\n')).length>445)body.splice(-2,1);
+  return body.join('\n');
+}
+// One durable identity per character, game day and tier. Keep the pre-existing
+// title format so manually requested, claimed and deleted letters still count.
+function apInsert(ch,title,body,item,count) {
+  const cid=ch.id,sender='活跃度';
+  return db.tx(()=>{
+    if(!db.queryOne('SELECT id FROM characters WHERE id=? AND deleted=0 FOR UPDATE',cid))throw Error('AP character unavailable');
+    const old=db.queryOne('SELECT item_id,item_count FROM mails WHERE character_id=? AND sender_id=0 AND sender_name=? AND title=? LIMIT 1 FOR UPDATE',cid,sender,title);
+    if(old){
+      if(Number(old.item_id)!==item || Number(old.item_count)!==count)throw Error('AP reward identity mismatch');
+      return false;
+    }
+    const n=db.exec('INSERT INTO mails (character_id,sender_id,sender_name,title,body,item_id,item_count) VALUES (?,0,?,?,?,?,?)',
+      cid,sender,title,body,item,count);
+    if(n!==1)throw Error('AP mail not confirmed');
+    return true;
+  });
+}
+function apQueue(st) {
+  const queue=st.boxQueue||(st.boxQueue=[]);
+  if(!Array.isArray(queue))throw Error('AP queue invalid');
+  for(const r of apRules().boxes) {
+    if(r[0]<=st.total && !st.claimed.includes(r[0]) && !queue.some(x=>x[0]===st.day&&x[1]===r[0]))queue.push([st.day,r[0]]);
+  }
+}
+function apDeliver(s,st,allowMedals) {
+  const rules=apRules(), ch=s.ch;
+  let sent=false;
+  for(let i=0;st.boxQueue.length && i<8;i++){
+    const [day,points]=st.boxQueue[0],r=rules.boxes.find(x=>x[0]===points);
+    if(!r || !Number.isInteger(day) || day<1 || day>st.day || (day===st.day&&points>st.total))throw Error('AP tier invalid');
+    const body=day===st.day?apSummary(st,false):'补发前一游戏日已达到的活跃度礼盒，请领取附件。';
+    sent=apInsert(ch,'礼盒 '+points+'点 AP-'+day,body,r[2],r[3])||sent;
+    if(day===st.day && !st.claimed.includes(points))st.claimed.push(points);
+    st.boxQueue.shift();ch.kv.set(AP_KEY,st);
+  }
+  if(allowMedals)for(let i=0;st.pending.length && i<4;i++){
+    const [day,p]=st.pending[0],r=rules.medals.find(x=>p>=x[0]&&p<=x[1]);
+    if(!r || !Number.isInteger(day) || day<1 || day>=st.day || !Number.isInteger(p) || p>100)throw Error('AP medal invalid');
+    sent=apInsert(ch,'奖牌 AP-'+day,'上个游戏日获得 '+p+' 点活跃度，请领取奖牌。',r[2],r[3])||sent;
+    st.pending.shift();ch.kv.set(AP_KEY,st);
+  }
+  return sent;
+}
+// Only create the day's briefing on a real mailbox request. Reuse the actual
+// letter ID and the native attachment pickup path; never synthesize AP packets.
+function apInbox(s) {
+  if(!s || !s.ch)return null;
+  try{
+    if(apEvent(s,'inbox')===undefined)return null;
+    const st=s.ch.kv.get(AP_KEY,null);
+    if(!st || st.day!==Number(server.gameDay()))return null;
+    const title=apLetterTitle(st.day),body=apSummary(st,true);
+    if(!st.guideCreated){
+      apInsert(s.ch,title,body,0,0);
+      st.guideCreated=true;s.ch.kv.set(AP_KEY,st);
+    }
+    return {title,body};
+  }catch(e){log.error('AP inbox unavailable',e);return null;}
 }
 function apEvent(s,actions,arg) {
   try {
@@ -246,6 +322,8 @@ function apEvent(s,actions,arg) {
       const old=st;
       st=apNew(ch,day);
       if (old) {
+        apQueue(old);
+        st.boxQueue=old.boxQueue;
         st.pending=old.pending;
         if (old.total>=80) st.pending.push([old.day,old.total]);
       }
@@ -257,42 +335,15 @@ function apEvent(s,actions,arg) {
     if (cmd==='login' || cmd==='day' || fresh) events.push(1);
     if ((cmd==='login'||cmd==='day'||events.includes(14)||cmd==='job') && ch.expertJob>0) apCount(st,34);
     for (const action of events) if (Number.isInteger(action)) apCount(st,action,arg);
-    if (changed || previous!==st.total) ch.kv.set(AP_KEY,st);
-    if (cmd==='login' || cmd==='query' || cmd==='claim') {
-      for (let i=0;st.pending.length && i<4;i++) {
-        const [d,p]=st.pending[0],m=apRules().medals.find(r=>p>=r[0]&&p<=r[1]);
-        if (!m || !Number.isInteger(d) || d>=day || p>100) throw Error('AP invalid medal');
-        sent=apMail(s,d,m,true)||sent;
-        st.pending.shift();ch.kv.set(AP_KEY,st);
-      }
-    }
-    let msg='';
-    if (cmd==='claim') {
-      const box=apRules().boxes.find(r=>r[0]===arg);
-      if (!box || st.total<arg) msg='尚未达到该档。';
-      else if (st.claimed.includes(arg)) msg='该档今天已经领取。';
-      else {
-        sent=apMail(s,day,box,false)||sent;
-        st.claimed.push(arg);ch.kv.set(AP_KEY,st);
-        msg='请到邮箱领取 '+arg+' 点礼盒。';
-      }
-    } else if (cmd==='tasks') {
-      const names={1:'登录',3:'心情',4:'袖珍罐',6:'NPC生产',7:'分解',8:'金牌',9:'拍卖上架',10:'组队通关',11:'赠礼',12:'强化',13:'加百利',14:'每日任务',15:'无复活通关',16:'S级',17:'王者',18:'个人战',19:'团队战',20:'擂台赛',21:'金牌装备',22:'疲劳156',24:'逆袭之谷',25:'南部溪谷',26:'无尽祭坛',27:'远古',28:'异界',29:'炼金',30:'控偶',32:'自用分解机',34:'副职业'};
-      const left=[];
-      for (const k of Object.keys(st.picked)) {
-        if (!names[k]) continue;
-        const r=apRules().rules[st.picked[k]-1],n=st.hits[k]||0;
-        if (r.points[n]>0) left.push(names[k]+(k==='11'?'#'+r.arg:'')+'+'+r.points[n]);
-      }
-      for (let i=0;i<left.length;i+=6) apNotify(s,left.slice(i,i+6).join(' '));
-      if (!left.length) msg='今天已接入的项目都完成了。';
-    } else if (cmd==='query') {
-      const ready=apRules().boxes.filter(r=>st.total>=r[0]&&!st.claimed.includes(r[0])).map(r=>r[0]);
-      const gift=apRules().rules[(st.picked[11]||0)-1];
-      msg='今日 '+st.total+'/100，可领 '+(ready.join('/')||'暂无')+'。!ap list 查看任务，!ap 10 领首档。'+(gift?'赠礼 NPC '+gift.arg+'。':'');
-    } else if (apRules().boxes.some(r=>previous<r[0]&&st.total>=r[0])) msg='已达 '+st.total+' 点，输入 !ap 查看可领礼盒。';
-    if (sent) require('mail').notifyNew(s);
-    if (msg) apNotify(s,msg);
+    apQueue(st);
+    if (changed || previous!==st.total || st.boxQueue.length)ch.kv.set(AP_KEY,st);
+    if(st.boxQueue.length || st.pending.length)
+      sent=apDeliver(s,st,['login','inbox','query','claim'].includes(cmd));
+    if(sent && cmd!=='inbox')require('mail').notifyNew(s);
+    // Compatibility for players with older instructions. No automatic chat prompts.
+    if(cmd==='claim')apNotify(s,st.claimed.includes(arg)?'礼盒已寄出，请到邮箱领取附件。':'尚未达到该档。');
+    else if(cmd==='tasks')for(const line of apSummary(st,true).split('\n'))apNotify(s,line);
+    else if(cmd==='query')apNotify(s,'今日 '+st.total+'/100，已达标的礼盒自动寄到邮箱。');
     return st.total;
   } catch(e) {
     log.error('A12 AP event failed',e);
@@ -336,3 +387,4 @@ function apSpecial(s,kind,id) {
 module.exports.apEvent=apEvent;
 module.exports.apClear=apClear;
 module.exports.apSpecial=apSpecial;
+module.exports.apInbox=apInbox;
